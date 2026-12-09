@@ -12,6 +12,6 @@
   },
   "overrides": {
     "@azure/msal-node": "^7.1.0",
-    "basic-ftp": "^6.2.3"
+    "basic-ftp": "^6.2.6"
   }
 }
