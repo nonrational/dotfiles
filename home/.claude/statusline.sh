@@ -85,12 +85,25 @@ segments+=("${YELLOW}$(printf '$%.2f' "$cost")${RESET}")
 fmt_dur $(( dur_ms / 1000 ))
 segments+=("${DIM}${FMT_DUR}${RESET}")
 [ -n "$since_turn" ] && segments+=("${DIM}+${since_turn}${RESET}")
-[ -n "$dir" ] && segments+=("${dir##*/}")
-
-# Ask git about the workspace, not about wherever this script happened to run.
-if [ -n "$dir" ] && branch=$(git -C "$dir" branch --show-current 2>/dev/null) && [ -n "$branch" ]; then
-  segments+=("${GREEN}${branch}${RESET}")
+# Name the project after its main repository, not the directory: a linked
+# worktree's directory is usually named for its branch, which hides the
+# project and prints the branch twice. Ask git about the workspace, not about
+# wherever this script happened to run. One git spawn; HEAD is read with a
+# builtin, which also covers an unborn branch, where rev-parse HEAD fails.
+project="${dir##*/}" branch=""
+if [ -n "$dir" ] && git_dirs=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir --git-dir 2>/dev/null); then
+  common_dir=${git_dirs%%$'\n'*} git_dir=${git_dirs#*$'\n'}
+  # A non-bare repo keeps its objects in <project>/.git; a bare one is <project>.git.
+  if [ "${common_dir##*/}" = .git ]; then common_dir=${common_dir%/*}; fi
+  project=${common_dir##*/}
+  project=${project%.git}
+  # Detached HEAD holds a sha, not a ref: show no branch, as `branch --show-current` did.
+  if read -r head < "$git_dir/HEAD" 2>/dev/null && [[ $head == "ref: refs/heads/"* ]]; then
+    branch=${head#ref: refs/heads/}
+  fi
 fi
+[ -n "$project" ] && segments+=("$project")
+[ -n "$branch" ] && segments+=("${GREEN}${branch}${RESET}")
 
 printf '%s' "${segments[0]}"
 printf "${DIM} · ${RESET}%s" "${segments[@]:1}"
