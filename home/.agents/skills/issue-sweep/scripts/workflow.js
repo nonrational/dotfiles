@@ -124,7 +124,7 @@ ${A.ctx}
 
 ISSUE TRACKER: read with \`gh issue view N --comments\`. ${DISCLAIMER ? `Any comment you post on an ISSUE begins with the line  ${DISCLAIMER}` : 'Issue comments carry no provenance line.'} Comments on PULL REQUESTS carry no provenance line and no AI attribution of any kind.
 
-PULL REQUEST: \`gh pr create --draft --base ${A.defaultBranch} --head <branch> --title "<plain sentence, no prefix>" --body "$(cat <<'EOF' … EOF)"\`. Body: \`Resolves #N\` alone on the first line, above the first heading (\`Part of #N\` when later phases remain); then exactly four H3 sections: ### Problem, ### Motivation, ### Proposed Solution (fold in how it was verified and what was deliberately skipped), ### Feedback (what a reviewer should focus on, what is riskiest, which calls need a second opinion). Nothing else: no AI-attribution footer, no "Generated with" line, no session link. If the repo ships its own PR template, that wins; say so in your report. Request NO reviewer and add NO labels; the orchestrator does both at close of run.
+PULL REQUEST: \`gh pr create --draft --base ${A.defaultBranch} --head <branch> --title "<plain sentence, no prefix>" --body "$(cat <<'EOF' … EOF)"\`. Body: \`Resolves #N\` alone on the first line, above the first heading (\`Part of #N\` when later phases remain); then exactly three H3 sections: ### Why (the problem and why now), ### What changed (ending in a bold **Gotchas:** line when anything is non-obvious or deliberately skipped), ### How to review (what was verified, what was not, where to look closely and which calls need a second opinion). Nothing else: no AI-attribution footer, no "Generated with" line, no session link. If the repo ships its own PR template, that wins; say so in your report. Request NO reviewer and add NO labels; the orchestrator does both at close of run.
 `
 
 function branchSetup(it) {
@@ -195,7 +195,7 @@ ${it.planPath ? `THE PLAN: ${it.planPath} on the branch (it states the intended 
 
 Load the code-review-register skill before drafting any comment text (Skill tool, name "code-review-register") and write in that register; if it is unavailable, plain declarative prose per the repo's review conventions.
 
-READ: the issue thread (\`gh issue view ${it.n} --comments\`), the PR body, the full diff, and every changed file WHOLE. Hunt the defect classes the shared context names for this repo, plus the universal ones: edge cases, races, domain-encoding mistakes, spec mismatches against the thread, dishonest or missing tests (asserting on the fixture they built, mocked-away behaviour, no red step), migration hazards, documented-convention violations, a PR body missing the four sections or with the issue link buried. Decisions the orchestrator or the brief made on purpose are not defects.
+READ: the issue thread (\`gh issue view ${it.n} --comments\`), the PR body, the full diff, and every changed file WHOLE. Hunt the defect classes the shared context names for this repo, plus the universal ones: edge cases, races, domain-encoding mistakes, spec mismatches against the thread, dishonest or missing tests (asserting on the fixture they built, mocked-away behaviour, no red step), migration hazards, documented-convention violations, a PR body missing the three sections or with the issue link buried. Decisions the orchestrator or the brief made on purpose are not defects.
 
 REPRODUCE BEFORE ESCALATING: a blocking finding needs concrete inputs and the wrong output they produce, obtained by running code or a test. Anything you could not reproduce is minor, phrased as a question.
 
