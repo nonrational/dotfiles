@@ -133,6 +133,7 @@ test:
 	./test/test_fish.sh
 	./test/test_macos_defaults.sh
 	./test/test_setup.sh
+	./test/test_agent_settings.sh
 	./test/test_exe_box.sh
 
 deploy:

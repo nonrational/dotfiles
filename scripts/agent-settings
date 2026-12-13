@@ -1,0 +1,84 @@
+#!/bin/bash
+# Compile agent config files from JSON parts in settings.d/<tool>/.
+set -eu -o pipefail
+
+SCRIPT="$(readlink -f "$0")"
+SCRIPT_DIR="$(dirname "$SCRIPT")"
+
+die() { echo "agent-settings: $1" >&2; exit "${2:-1}"; }
+
+valid_tool() {
+    case "$1" in claude | agy | codex) return 0 ;; *) return 1 ;; esac
+}
+
+state_dir() { echo "${XDG_STATE_HOME:-$HOME/.local/state}/agent-settings/$1"; }
+
+# Prints one part path per line: dirs in search-path order, files lexical.
+# Files starting with _ hold metadata, not settings.
+list_parts() {
+    local tool="$1" dir f dirs=() oldifs="$IFS"
+    dirs+=("${AGENT_SETTINGS_BASE:-$SCRIPT_DIR/../settings.d}")
+    IFS=:
+    for dir in ${AGENT_SETTINGS_PATH:-}; do
+        [ -n "$dir" ] && dirs+=("$dir")
+    done
+    IFS="$oldifs"
+    for dir in "${dirs[@]}"; do
+        for f in "$dir/$tool"/*.json; do
+            [ -e "$f" ] || continue
+            case "$(basename "$f")" in _*) continue ;; esac
+            echo "$f"
+        done
+    done
+}
+
+# Validate before merging so a torn part is named in the error, not buried in
+# a jq stack.
+check_json() {
+    if [ ! -s "$1" ] || ! jq empty "$1" 2>/dev/null; then
+        die "invalid JSON in $1"
+    fi
+}
+
+cmd_compile() {
+    local use_local=1 tool part files=() sd
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --no-local) use_local=0; shift ;;
+            *) break ;;
+        esac
+    done
+    tool="${1:-}"
+    valid_tool "$tool" || die "unknown tool: $tool" 2
+    sd="$(state_dir "$tool")"
+
+    while IFS= read -r part; do
+        [ -n "$part" ] && files+=("$part")
+    done < <(list_parts "$tool")
+    [ "${#files[@]}" -gt 0 ] || die "no parts for $tool" 1
+    for part in "${files[@]}"; do check_json "$part"; done
+
+    if [ "$use_local" = 1 ] && [ -e "$sd/local.json" ]; then
+        check_json "$sd/local.json"
+        files+=("$sd/local.json")
+    fi
+
+    local tomb='[]'
+    if [ "$use_local" = 1 ] && [ -e "$sd/tombstones.json" ]; then
+        check_json "$sd/tombstones.json"
+        jq -e 'type == "array" and all(.[]; type == "object" and (.path | type) == "array")' \
+            "$sd/tombstones.json" >/dev/null 2>&1 \
+            || die "invalid tombstones in $sd/tombstones.json: need an array of items with an array path"
+        tomb="$(cat "$sd/tombstones.json")"
+    fi
+
+    jq -n --indent 2 -L "$SCRIPT_DIR" --argjson tomb "$tomb" \
+        'include "agent-settings";
+          reduce inputs as $p ({}; merge(.; $p)) | apply_tombstones($tomb)' \
+        "${files[@]}"
+}
+
+case "${1:-}" in
+    compile) shift; cmd_compile "$@" ;;
+    *) die "usage: agent-settings compile [--no-local] <tool>" 2 ;;
+esac
