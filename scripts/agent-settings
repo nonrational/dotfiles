@@ -11,25 +11,47 @@ valid_tool() {
     case "$1" in claude | agy | codex) return 0 ;; *) return 1 ;; esac
 }
 
+tool_live() {
+    case "$1" in
+        claude) echo "$HOME/.claude/settings.json" ;;
+        agy) echo "$HOME/.gemini/antigravity-cli/settings.json" ;;
+        codex) echo "$HOME/.codex/hooks.json" ;;
+    esac
+}
+
 state_dir() { echo "${XDG_STATE_HOME:-$HOME/.local/state}/agent-settings/$1"; }
 
 # Prints one part path per line: dirs in search-path order, files lexical.
 # Files starting with _ hold metadata, not settings.
 list_parts() {
-    local tool="$1" dir f dirs=() oldifs="$IFS"
-    dirs+=("${AGENT_SETTINGS_BASE:-$SCRIPT_DIR/../settings.d}")
-    IFS=:
-    for dir in ${AGENT_SETTINGS_PATH:-}; do
-        [ -n "$dir" ] && dirs+=("$dir")
-    done
-    IFS="$oldifs"
-    for dir in "${dirs[@]}"; do
+    local tool="$1" dir f
+    while IFS= read -r dir; do
         for f in "$dir/$tool"/*.json; do
             [ -e "$f" ] || continue
             case "$(basename "$f")" in _*) continue ;; esac
             echo "$f"
         done
+    done < <(search_dirs)
+}
+
+# Parts search path: the base dir, then each AGENT_SETTINGS_PATH entry.
+search_dirs() {
+    local dir oldifs="$IFS"
+    echo "${AGENT_SETTINGS_BASE:-$SCRIPT_DIR/../settings.d}"
+    IFS=:
+    for dir in ${AGENT_SETTINGS_PATH:-}; do
+        [ -n "$dir" ] && echo "$dir"
     done
+    IFS="$oldifs"
+}
+
+# Machine-owned top-level keys for a tool, unioned across the search path.
+list_owned() {
+    local dir
+    while IFS= read -r dir; do
+        [ -f "$dir/$1/_machine-owned" ] && grep -v '^[[:space:]]*$' "$dir/$1/_machine-owned"
+    done < <(search_dirs) | sort -u
+    return 0
 }
 
 # Validate before merging so a torn part is named in the error, not buried in
@@ -78,7 +100,135 @@ cmd_compile() {
         "${files[@]}"
 }
 
+# Temp file + mv so a crash never leaves a half-written file. Reads stdin.
+write_atomic() {
+    local dest="$1" tmp
+    mkdir -p "$(dirname "$dest")" || return 1
+    tmp="$(mktemp "$dest.XXXXXX")" || return 1
+    if cat > "$tmp" && mv "$tmp" "$dest"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Tracked live files belong to the repo; reconcile must not write through
+# them. Any git error (not a repo, no git) means untracked.
+is_tracked() {
+    local real
+    real="$(readlink -f "$1")"
+    git -C "$(dirname "$real")" ls-files --error-unmatch "$(basename "$real")" >/dev/null 2>&1
+}
+
+# Copy $2 into backups/ under a timestamp; the _NN suffix keeps same-second
+# backups distinct and still sorted after the bare name. Keeps the newest 20.
+backup_live() {
+    local sd="$1" src="$2" ts name n=0 f
+    mkdir -p "$sd/backups" || return 1
+    ts="$(date -u +%Y%m%dT%H%M%S)"
+    name="$ts.json"
+    while [ -e "$sd/backups/$name" ]; do
+        n=$((n + 1))
+        name="${ts}_$(printf '%02d' "$n").json"
+    done
+    cp "$src" "$sd/backups/$name" || return 1
+    # awk instead of `head -n -20`: BSD head rejects negative counts.
+    LC_ALL=C ls -1 "$sd/backups" | LC_ALL=C sort \
+        | awk -v k=20 '{a[NR]=$0} END{for(i=1;i<=NR-k;i++)print a[i]}' \
+        | while IFS= read -r f; do rm -f "$sd/backups/$f"; done
+    return 0
+}
+
+newest_backup() {
+    local f
+    f="$(LC_ALL=C ls -1 "$1/backups" 2>/dev/null | LC_ALL=C sort | tail -n 1)"
+    [ -n "$f" ] && echo "$1/backups/$f"
+    return 0
+}
+
+reconcile_tool() {
+    local tool="$1" live sd tmp c a l existed=1 first=0 owned out
+    live="$(tool_live "$tool")"
+    sd="$(state_dir "$tool")"
+    if [ -z "$(list_parts "$tool")" ]; then
+        echo "skip $tool: no parts"; return 0
+    fi
+    if is_tracked "$live"; then
+        echo "skip $tool: $live is tracked by git"; return 0
+    fi
+
+    tmp="$(mktemp -d)" || return 1
+    c="$tmp/c.json"; a="$tmp/a.json"; l="$tmp/l.json"
+    cmd_compile "$tool" > "$c" || { rm -rf "$tmp"; return 1; }
+    if [ -e "$sd/applied.json" ]; then
+        check_json "$sd/applied.json"
+        cp "$sd/applied.json" "$a" || { rm -rf "$tmp"; return 1; }
+    else
+        first=1
+        cp "$c" "$a" || { rm -rf "$tmp"; return 1; }
+    fi
+    if [ -e "$live" ]; then
+        check_json "$live"
+        cp "$live" "$l" || { rm -rf "$tmp"; return 1; }
+    else
+        existed=0
+        local bk
+        # Backups hold the file as it was before each write, so restoring from
+        # one would read every repo change since as a machine edit. Prefer the
+        # snapshot of what reconcile last wrote.
+        if [ -s "$sd/last-written.json" ]; then bk="$sd/last-written.json"; else bk="$(newest_backup "$sd")"; fi
+        if [ -n "$bk" ]; then
+            echo "restored $tool from $bk"
+            cp "$bk" "$l" || { rm -rf "$tmp"; return 1; }
+        else
+            # Nothing to compare against: the compiled result is the live file.
+            cp "$c" "$l" || { rm -rf "$tmp"; return 1; }
+        fi
+    fi
+
+    owned="$(list_owned "$tool" | jq -R . | jq -s -c .)"
+    out="$(jq -n --indent 2 -L "$SCRIPT_DIR" --slurpfile c "$c" --slurpfile a "$a" \
+        --slurpfile l "$l" --argjson owned "$owned" --argjson first "$first" \
+        'include "agent-settings";
+          # No baseline yet: a key the live file lacks was never removed by the
+          # machine, so only additions and changes carry over.
+          [drift($a[0]; $l[0]; $owned) | select($first == 0 or .op != "remove")] as $m
+          | apply_machine($c[0]; $m) as $r
+          | $r.result as $res
+          | reduce $owned[] as $k ($res; if $l[0] | has($k) then .[$k] = $l[0][$k] else . end)
+          | {result: ., conflicts: $r.conflicts}')" || { rm -rf "$tmp"; die "reconcile failed for $tool"; }
+
+    if [ "$existed" = 1 ]; then
+        backup_live "$sd" "$live" || { rm -rf "$tmp"; return 1; }
+    fi
+    jq -r --arg t "$tool" '.conflicts[]
+        | "conflict \($t): \(.path | map(tostring) | join(".")) kept repo value, machine had \(if .op == "change" then .to elif has("entry") then .entry elif .op == "add" then .value else "no value" end | tojson)"' \
+        <<<"$out"
+    # mv over a symlink replaces the link itself, so no rm first.
+    jq --indent 2 .result <<<"$out" > "$tmp/r.json" || { rm -rf "$tmp"; return 1; }
+    write_atomic "$live" < "$tmp/r.json" || { rm -rf "$tmp"; die "cannot write $live"; }
+    write_atomic "$sd/last-written.json" < "$tmp/r.json" || { rm -rf "$tmp"; die "cannot write $sd/last-written.json"; }
+    write_atomic "$sd/applied.json" < "$c" || { rm -rf "$tmp"; die "cannot write $sd/applied.json"; }
+    if [ ! -e "$sd/reviewed-at" ]; then
+        date +%s > "$tmp/t" && write_atomic "$sd/reviewed-at" < "$tmp/t" || { rm -rf "$tmp"; die "cannot write $sd/reviewed-at"; }
+    fi
+    rm -rf "$tmp"
+}
+
+cmd_reconcile() {
+    local tool rc=0
+    if [ $# -gt 0 ]; then
+        valid_tool "$1" || die "unknown tool: $1" 2
+        reconcile_tool "$1"
+        return
+    fi
+    for tool in claude agy codex; do
+        [ -n "$(list_parts "$tool")" ] || continue
+        reconcile_tool "$tool" || rc=1
+    done
+    return $rc
+}
+
 case "${1:-}" in
+    reconcile) shift; cmd_reconcile "$@" ;;
     compile) shift; cmd_compile "$@" ;;
-    *) die "usage: agent-settings compile [--no-local] <tool>" 2 ;;
+    *) die "usage: agent-settings compile [--no-local] <tool> | reconcile [<tool>]" 2 ;;
 esac

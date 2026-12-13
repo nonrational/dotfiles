@@ -139,6 +139,11 @@ test:
 deploy:
 	./deploy.sh apply
 	@$(MAKE) skip-mutable-settings
+	./scripts/agent-settings reconcile
+
+# Reconcile compiled agent settings into the live files without a symlink deploy.
+reconcile-settings:
+	./scripts/agent-settings reconcile
 
 # Antigravity writes workspace trust state into its tracked settings.json
 # through the ~/.gemini symlink, so private repo paths accumulate in a file
