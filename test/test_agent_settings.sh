@@ -213,10 +213,135 @@ test_readonly_live_dir_fails() {
   chmod u+w "$HOME/.claude"
   [ $rc -ne 0 ] && cmp -s "$XDG_STATE_HOME/agent-settings/claude/applied.json" "$SB/applied" && ok readonly_dir || bad "readonly_dir: $rc"
 }
+
+BELL='{"hooks":{"Stop":[{"hooks":[{"command":"bell"}]}]}}'
+# id_of <tool> <review-line pattern>
+id_of() { agent_settings review "$1" | grep -E "$2" | head -n 1 | cut -d' ' -f2; }
+
 test_machine_entry_removal_survives() {
   setup_rec; edit_live '.hooks.Stop |= map(select(.hooks[0].command != "b"))'
   agent_settings reconcile claude >/dev/null
   jq -e '[.hooks.Stop[].hooks[].command] | index("b") == null' "$(LIVE)" >/dev/null && ok machine_entry_removal || bad machine_entry_removal
+}
+test_review_lists_items() {
+  setup_rec; edit_live '.voice={"enabled":true}'
+  agent_settings review claude | grep -qE '^claude [0-9a-f]{8} add voice ' && ok review_lists || bad review_lists
+}
+test_review_ids_stable() {
+  setup_rec; edit_live '.voice={"enabled":true}'
+  [ "$(agent_settings review claude)" = "$(agent_settings review claude)" ] && ok ids_stable || bad ids_stable
+}
+test_owned_not_listed() {
+  setup_rec; edit_live '.model="fable"'
+  [ "$(agent_settings review claude)" = "claude: no drift" ] && ok owned_not_listed || bad owned_not_listed
+}
+test_review_states() {
+  sandbox; part claude 00.json "$BASEPART"
+  a=$(agent_settings review claude); b=$(agent_settings review codex)
+  [ "$a" = "claude: not reconciled yet" ] && grep -q '^skip codex:' <<<"$b" && ok review_states || bad "review_states: $a / $b"
+}
+test_review_writes_reviewed_at() {
+  setup_rec; echo 1 > "$XDG_STATE_HOME/agent-settings/claude/reviewed-at"
+  agent_settings review claude >/dev/null
+  [ "$(cat "$XDG_STATE_HOME/agent-settings/claude/reviewed-at")" -gt 1000 ] && ok reviewed_at || bad reviewed_at
+}
+test_adopt_writes_part() {
+  setup_rec; edit_live '.voice={"enabled":true}'
+  id=$(id_of claude ' add voice ')
+  agent_settings adopt claude "$id" 30-voice.json >/dev/null
+  [ "$(jq -cS . "$SB/parts/claude/30-voice.json")" = '{"voice":{"enabled":true}}' ] \
+    && [ "$(agent_settings review claude)" = "claude: no drift" ] && ok adopt_part || bad adopt_part
+}
+test_adopt_entry_appends() {
+  setup_rec; edit_live '.hooks.Stop += [{"hooks":[{"command":"moshi"}]}]'
+  id=$(id_of claude ' add hooks.Stop ')
+  agent_settings adopt claude "$id" 30-moshi.json >/dev/null
+  [ "$(jq -c . "$SB/parts/claude/30-moshi.json")" = '{"hooks":{"Stop":[{"hooks":[{"command":"moshi"}]}]}}' ] \
+    && [ "$(agent_settings review claude)" = "claude: no drift" ] && ok adopt_entry || bad adopt_entry
+}
+test_adopt_removal_edits_part() {
+  setup_rec; part claude 40-tmux-bell.json "$BELL"; agent_settings reconcile claude >/dev/null
+  edit_live '.hooks.Stop |= map(select(.hooks[0].command != "bell"))'
+  id=$(id_of claude ' remove hooks.Stop ')
+  agent_settings adopt claude "$id" >/dev/null
+  jq -e '.hooks.Stop | length == 0' "$SB/parts/claude/40-tmux-bell.json" >/dev/null \
+    && [ "$(agent_settings review claude)" = "claude: no drift" ] && ok adopt_removal || bad adopt_removal
+}
+test_adopt_removal_without_part_fails() {
+  setup_rec; edit_live 'del(.theme)'; id=$(id_of claude ' remove theme ')
+  part claude 00.json '{"model":"opus","hooks":{"Stop":[{"hooks":[{"command":"a"}]},{"hooks":[{"command":"b"}]}]}}'
+  agent_settings adopt claude "$id" >/dev/null 2>&1; [ $? -ne 0 ] && ok adopt_no_part || bad adopt_no_part
+}
+test_keep_addition_local() {
+  setup_rec; edit_live '.voice={"enabled":true}'
+  agent_settings keep claude "$(id_of claude ' add voice ')" >/dev/null
+  jq -e '.voice.enabled' "$XDG_STATE_HOME/agent-settings/claude/local.json" >/dev/null \
+    && [ "$(agent_settings review claude)" = "claude: no drift" ] && jq -e '.voice.enabled' "$(LIVE)" >/dev/null \
+    && ok keep_add || bad keep_add
+}
+test_keep_removal_tombstone() {
+  setup_rec; part claude 40-tmux-bell.json "$BELL"; agent_settings reconcile claude >/dev/null
+  edit_live '.hooks.Stop |= map(select(.hooks[0].command != "bell"))'
+  agent_settings keep claude "$(id_of claude ' remove hooks.Stop ')" >/dev/null
+  agent_settings reconcile claude >/dev/null
+  jq -e 'length == 1' "$XDG_STATE_HOME/agent-settings/claude/tombstones.json" >/dev/null \
+    && ! grep -q bell "$(LIVE)" && [ "$(agent_settings review claude)" = "claude: no drift" ] \
+    && ok keep_removal || bad keep_removal
+}
+test_drop_addition() {
+  setup_rec; edit_live '.voice={"enabled":true}'
+  agent_settings drop claude "$(id_of claude ' add voice ')" >/dev/null
+  jq -e 'has("voice") | not' "$(LIVE)" >/dev/null && ok drop_add || bad drop_add
+}
+test_drop_change() {
+  setup_rec; edit_live '.theme="solar"'
+  agent_settings drop claude "$(id_of claude ' change theme ')" >/dev/null
+  jq -e '.theme == "dark"' "$(LIVE)" >/dev/null && ok drop_change || bad drop_change
+}
+test_drop_removal_restores() {
+  setup_rec; edit_live '.hooks.Stop |= map(select(.hooks[0].command != "b"))'
+  agent_settings drop claude "$(id_of claude ' remove hooks.Stop ')" >/dev/null
+  jq -e '[.hooks.Stop[].hooks[].command] | index("b") != null' "$(LIVE)" >/dev/null && ok drop_removal || bad drop_removal
+}
+test_failed_adopt_keeps_target() { # a jq runtime error must not truncate the tracked part
+  setup_rec '{"theme":"dark","a":{"b":1}}'; edit_live '.a.b=2'; id=$(id_of claude ' change a.b ')
+  part claude 30-x.json '{"a":5}'
+  cp "$SB/parts/claude/30-x.json" "$SB/before"
+  agent_settings adopt claude "$id" 30-x.json >/dev/null 2>&1; rc=$?
+  [ $rc -ne 0 ] && cmp -s "$SB/parts/claude/30-x.json" "$SB/before" && ok failed_adopt || bad "failed_adopt: $rc"
+}
+test_failed_keep_keeps_target() { # tombstones.json of the wrong shape must survive a failing keep
+  setup_rec; edit_live 'del(.theme)'; id=$(id_of claude ' remove theme ')
+  echo '{}' > "$XDG_STATE_HOME/agent-settings/claude/tombstones.json"
+  agent_settings keep claude "$id" >/dev/null 2>&1; rc=$?
+  [ $rc -ne 0 ] && [ "$(cat "$XDG_STATE_HOME/agent-settings/claude/tombstones.json")" = '{}' ] && ok failed_keep || bad "failed_keep: $rc"
+}
+test_keep_change_no_conflict() {
+  setup_rec; edit_live '.theme="solar"'
+  out=$(agent_settings keep claude "$(id_of claude ' change theme ')")
+  jq -e '.theme == "solar"' "$(LIVE)" >/dev/null && ! grep -q conflict <<<"$out" && ok keep_change_no_conflict || bad "keep_change_no_conflict: $out"
+}
+test_adopt_change_no_conflict() {
+  setup_rec; edit_live '.theme="solar"'
+  out=$(agent_settings adopt claude "$(id_of claude ' change theme ')" 30-theme.json)
+  jq -e '.theme == "solar"' "$(LIVE)" >/dev/null && ! grep -q conflict <<<"$out" && ok adopt_change_no_conflict || bad "adopt_change_no_conflict: $out"
+}
+test_unknown_id_exit_1() {
+  setup_rec; err=$(agent_settings keep claude deadbeef 2>&1); rc=$?
+  [ $rc -eq 1 ] && grep -q 'no drift item deadbeef for claude' <<<"$err" && ok unknown_id || bad "unknown_id: $rc $err"
+}
+test_check_silent_within_7_days() {
+  setup_rec; edit_live '.voice=1'; date +%s > "$XDG_STATE_HOME/agent-settings/claude/reviewed-at"
+  [ -z "$(agent_settings check)" ] && ok check_recent || bad check_recent
+}
+test_check_prints_after_7_days() {
+  setup_rec; edit_live '.voice=1'; echo $(( $(date +%s) - 604801 )) > "$XDG_STATE_HOME/agent-settings/claude/reviewed-at"
+  got=$(agent_settings check); rc=$?
+  [ $rc -eq 0 ] && [ "$got" = "settings drift: 1 unreviewed (claude 1). Run: make settings-review" ] && ok check_old || bad "check_old: $got"
+}
+test_check_silent_no_drift() {
+  setup_rec; echo 1 > "$XDG_STATE_HOME/agent-settings/claude/reviewed-at"
+  [ -z "$(agent_settings check)" ] && ok check_no_drift || bad check_no_drift
 }
 test_merge_rules
 test_search_path_order
@@ -250,6 +375,28 @@ test_backups_pruned_to_20
 test_first_run_with_stub_live
 test_readonly_live_dir_fails
 test_machine_entry_removal_survives
+test_review_lists_items
+test_review_ids_stable
+test_owned_not_listed
+test_review_states
+test_review_writes_reviewed_at
+test_adopt_writes_part
+test_adopt_entry_appends
+test_adopt_removal_edits_part
+test_adopt_removal_without_part_fails
+test_keep_addition_local
+test_keep_removal_tombstone
+test_drop_addition
+test_drop_change
+test_drop_removal_restores
+test_failed_adopt_keeps_target
+test_failed_keep_keeps_target
+test_keep_change_no_conflict
+test_adopt_change_no_conflict
+test_unknown_id_exit_1
+test_check_silent_within_7_days
+test_check_prints_after_7_days
+test_check_silent_no_drift
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

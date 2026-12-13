@@ -145,6 +145,11 @@ deploy:
 reconcile-settings:
 	./scripts/agent-settings reconcile
 
+# List machine-side drift from the compiled settings, one item per line; then
+# resolve each with: scripts/agent-settings adopt|keep|drop <tool> <id>.
+settings-review:
+	./scripts/agent-settings review
+
 # Antigravity writes workspace trust state into its tracked settings.json
 # through the ~/.gemini symlink, so private repo paths accumulate in a file
 # this public repo tracks — committing them would name private repos here.

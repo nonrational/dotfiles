@@ -227,8 +227,219 @@ cmd_reconcile() {
     return $rc
 }
 
+# Review commands compare the live file with applied.json. Returns 0 ready,
+# 1 skip, 2 not reconciled yet, 3 live unreadable; DS_MSG explains 1 and 3.
+DS_MSG=""
+drift_state() {
+    local tool="$1" live sd
+    live="$(tool_live "$tool")"
+    sd="$(state_dir "$tool")"
+    if [ -z "$(list_parts "$tool")" ]; then DS_MSG="skip $tool: no parts"; return 1; fi
+    if is_tracked "$live"; then DS_MSG="skip $tool: $live is tracked by git"; return 1; fi
+    [ -e "$sd/applied.json" ] || return 2
+    if [ ! -s "$sd/applied.json" ] || ! jq empty "$sd/applied.json" 2>/dev/null; then
+        DS_MSG="invalid JSON in $sd/applied.json"; return 3
+    fi
+    if [ ! -s "$live" ] || ! jq empty "$live" 2>/dev/null; then
+        DS_MSG="$live is missing or not valid JSON"; return 3
+    fi
+    return 0
+}
+
+# One "<id><TAB><item>" line per drift item. Items come out of one jq pass,
+# key-sorted, so the id hashes exactly what `jq -cS` prints.
+drift_lines() {
+    local tool="$1" owned item id
+    owned="$(list_owned "$tool" | jq -R . | jq -s -c .)" || return 1
+    local items
+    items="$(jq -n -c -S -L "$SCRIPT_DIR" --slurpfile a "$(state_dir "$tool")/applied.json" \
+        --slurpfile l "$(tool_live "$tool")" --argjson owned "$owned" \
+        'include "agent-settings"; drift($a[0]; $l[0]; $owned)')" || return 1
+    [ -n "$items" ] || return 0
+    while IFS= read -r item; do
+        id="$(printf '%s\n' "$item" | git hash-object --stdin | cut -c1-8)" || return 1
+        printf '%s\t%s\n' "$id" "$item"
+    done <<<"$items"
+}
+
+# Resolve <tool> <id> to the item JSON in ITEM, or exit 1.
+find_item() {
+    local tool="$1" id="$2" rc=0 lines
+    valid_tool "$tool" || die "unknown tool: $tool" 2
+    drift_state "$tool" || rc=$?
+    case $rc in
+        1 | 3) die "$DS_MSG" ;;
+        2) die "$tool: not reconciled yet" ;;
+    esac
+    lines="$(drift_lines "$tool")" || die "cannot compute drift for $tool"
+    ITEM="$(printf '%s\n' "$lines" | awk -F'\t' -v id="$id" '$1 == id { print $2; exit }')"
+    [ -n "$ITEM" ] || die "no drift item $id for $tool"
+}
+
+review_tool() {
+    local tool="$1" rc=0 lines sd
+    drift_state "$tool" || rc=$?
+    case $rc in
+        1) echo "$DS_MSG"; return 0 ;;
+        2) echo "$tool: not reconciled yet"; return 0 ;;
+        3) die "$DS_MSG" ;;
+    esac
+    lines="$(drift_lines "$tool")" || die "cannot compute drift for $tool"
+    if [ -z "$lines" ]; then
+        echo "$tool: no drift"
+    else
+        while IFS=$'\t' read -r id item; do
+            printf '%s %s %s\n' "$tool" "$id" "$(jq -r '[.op, (.path | map(tostring) | join(".")),
+                (if .op == "change" then .to elif has("entry") then .entry else .value end | tojson)] | join(" ")' <<<"$item")"
+        done <<<"$lines"
+    fi
+    sd="$(state_dir "$tool")"
+    date +%s | write_atomic "$sd/reviewed-at" || die "cannot write $sd/reviewed-at"
+}
+
+cmd_review() {
+    local tool
+    if [ $# -gt 0 ]; then
+        valid_tool "$1" || die "unknown tool: $1" 2
+        review_tool "$1"
+        return
+    fi
+    for tool in claude agy codex; do
+        [ -n "$(list_parts "$tool")" ] || continue
+        review_tool "$tool" || return 1
+    done
+}
+
+# Run jq with the given args (stdin passes through) and replace $1 with its
+# output only when jq succeeds, so a runtime error never truncates the target.
+write_jq() {
+    local dest="$1" tmp rc=0
+    shift
+    tmp="$(mktemp)" || return 1
+    if jq "$@" > "$tmp"; then write_atomic "$dest" < "$tmp" || rc=1; else rc=1; fi
+    rm -f "$tmp"
+    return $rc
+}
+
+# Rewrite a JSON file through a jq program (extra jq args after the program);
+# a missing file starts as {}. Aborts on invalid JSON with nothing written.
+rewrite_json() {
+    local file="$1" prog="$2" cur
+    shift 2
+    if [ -e "$file" ]; then check_json "$file"; cur="$(cat "$file")"; else cur='{}'; fi
+    write_jq "$file" --indent 2 -L "$SCRIPT_DIR" "$@" "include \"agent-settings\"; $prog" <<<"$cur" \
+        || die "cannot write $file"
+}
+
+# jq snippet shared by adopt/keep: the value an add/change item sets.
+SET_PROG='if $i | has("entry") then
+    setpath($i.path; ((getpath($i.path) // []) | if any(. == $i.entry) then . else . + [$i.entry] end))
+  else setpath($i.path; (if $i.op == "change" then $i.to else $i.value end)) end'
+
+cmd_adopt() {
+    [ $# -ge 2 ] || die "usage: agent-settings adopt <tool> <id> [<part-file>]" 2
+    local tool="$1" id="$2" pf="${3:-}" base f hit=0
+    find_item "$tool" "$id"
+    base="${AGENT_SETTINGS_BASE:-$SCRIPT_DIR/../settings.d}/$tool"
+    if [ "$(jq -r .op <<<"$ITEM")" = remove ]; then
+        for f in "$base"/*.json; do
+            [ -e "$f" ] || continue
+            case "$(basename "$f")" in _*) continue ;; esac
+            check_json "$f"
+            if jq -e --argjson i "$ITEM" '
+                (try getpath($i.path) catch null) as $cur
+                | if $i | has("entry") then ($cur | type) == "array" and any($cur[]; . == $i.entry)
+                  else $cur != null end' "$f" >/dev/null; then
+                rewrite_json "$f" 'if $i | has("entry")
+                    then setpath($i.path; getpath($i.path) | map(select(. != $i.entry)))
+                    else delpaths([$i.path]) end' --argjson i "$ITEM"
+                hit=1
+            fi
+        done
+        [ "$hit" = 1 ] || die "no part in $base supplies that item"
+    else
+        [ -n "$pf" ] || die "adopt of an add or change needs a <part-file>" 2
+        case "$pf" in /* | *..* | _*) die "bad part file: $pf" 2 ;; esac
+        rewrite_json "$base/$pf" "$SET_PROG" --argjson i "$ITEM"
+    fi
+    reconcile_tool "$tool"
+}
+
+cmd_keep() {
+    [ $# -eq 2 ] || die "usage: agent-settings keep <tool> <id>" 2
+    local tool="$1" sd
+    find_item "$tool" "$2"
+    sd="$(state_dir "$tool")"
+    if [ "$(jq -r .op <<<"$ITEM")" = remove ]; then
+        if [ -e "$sd/tombstones.json" ]; then
+            check_json "$sd/tombstones.json"
+            write_jq "$sd/tombstones.json" --indent 2 --argjson i "$ITEM" \
+                'if any(.[]; . == $i) then . else . + [$i] end' "$sd/tombstones.json" \
+                || die "cannot write $sd/tombstones.json"
+        else
+            write_jq "$sd/tombstones.json" -n --indent 2 --argjson i "$ITEM" '[$i]' \
+                || die "cannot write $sd/tombstones.json"
+        fi
+    else
+        # Build the item as a fragment, then merge it so arrays append.
+        local frag
+        frag="$(jq -n -c --argjson i "$ITEM" "{} | $SET_PROG")" || die "cannot build fragment"
+        rewrite_json "$sd/local.json" 'merge(.; $f)' --argjson f "$frag"
+    fi
+    reconcile_tool "$tool"
+}
+
+cmd_drop() {
+    [ $# -eq 2 ] || die "usage: agent-settings drop <tool> <id>" 2
+    local tool="$1" live sd tmp
+    find_item "$tool" "$2"
+    live="$(tool_live "$tool")"
+    sd="$(state_dir "$tool")"
+    tmp="$(mktemp)" || die "cannot create temp file"
+    # Undo the machine change: the inverse of each item kind.
+    jq --indent 2 --argjson i "$ITEM" '
+        if $i.op == "add" then
+          if $i | has("entry") then setpath($i.path; getpath($i.path) | map(select(. != $i.entry)))
+          else delpaths([$i.path]) end
+        elif $i.op == "change" then setpath($i.path; $i.from)
+        elif $i | has("entry") then
+          setpath($i.path; ((getpath($i.path) // []) | . + [$i.entry]))
+        else setpath($i.path; $i.value) end' "$live" > "$tmp" || { rm -f "$tmp"; die "cannot rewrite $live"; }
+    backup_live "$sd" "$live" || { rm -f "$tmp"; die "cannot back up $live"; }
+    write_atomic "$live" < "$tmp" || { rm -f "$tmp"; die "cannot write $live"; }
+    rm -f "$tmp"
+}
+
+# Silent unless drift has sat unreviewed past the threshold; a session-start
+# reminder must never fail or print noise.
+cmd_check() {
+    local tool n total=0 oldest="" t now parts=""
+    for tool in claude agy codex; do
+        drift_state "$tool" || continue
+        n="$(drift_lines "$tool" 2>/dev/null | grep -c .)" || n=0
+        t="$(cat "$(state_dir "$tool")/reviewed-at" 2>/dev/null)" || t=0
+        case "$t" in '' | *[!0-9]*) t=0 ;; esac
+        if [ -z "$oldest" ] || [ "$t" -lt "$oldest" ]; then oldest="$t"; fi
+        if [ "$n" -gt 0 ]; then
+            total=$((total + n))
+            parts="${parts:+$parts, }$tool $n"
+        fi
+    done
+    [ "$total" -gt 0 ] || return 0
+    now="$(date +%s)"
+    if [ $((now - oldest)) -gt 604800 ]; then
+        echo "settings drift: $total unreviewed ($parts). Run: make settings-review"
+    fi
+    return 0
+}
+
 case "${1:-}" in
     reconcile) shift; cmd_reconcile "$@" ;;
     compile) shift; cmd_compile "$@" ;;
-    *) die "usage: agent-settings compile [--no-local] <tool> | reconcile [<tool>]" 2 ;;
+    review) shift; cmd_review "$@" ;;
+    adopt) shift; cmd_adopt "$@" ;;
+    keep) shift; cmd_keep "$@" ;;
+    drop) shift; cmd_drop "$@" ;;
+    check) shift; cmd_check "$@" ;;
+    *) die "usage: agent-settings compile [--no-local] <tool> | reconcile [<tool>] | review [<tool>] | adopt <tool> <id> [<part-file>] | keep <tool> <id> | drop <tool> <id> | check" 2 ;;
 esac
