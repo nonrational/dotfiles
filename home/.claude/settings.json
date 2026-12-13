@@ -81,6 +81,17 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/settings-drift.sh"
+          }
+        ]
+      }
     ]
   }
 }

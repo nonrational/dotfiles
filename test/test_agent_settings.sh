@@ -343,6 +343,30 @@ test_check_silent_no_drift() {
   setup_rec; echo 1 > "$XDG_STATE_HOME/agent-settings/claude/reviewed-at"
   [ -z "$(agent_settings check)" ] && ok check_no_drift || bad check_no_drift
 }
+# hook_tree <check-stub-body|-> builds hooks/ + scripts/ the way the repo lays them out
+hook_tree() {
+  sandbox; T="$SB/tree"; mkdir -p "$T/home/.claude/hooks" "$T/scripts"
+  cp "$ROOT/home/.claude/hooks/settings-drift.sh" "$T/home/.claude/hooks/"
+  if [ "$1" != "-" ]; then printf '#!/bin/bash\n%s\n' "$1" > "$T/scripts/agent-settings"; chmod +x "$T/scripts/agent-settings"; fi
+}
+test_hook_silent_without_cli() {
+  hook_tree -; got=$("$T/home/.claude/hooks/settings-drift.sh" </dev/null 2>&1); rc=$?
+  [ $rc -eq 0 ] && [ -z "$got" ] && ok hook_no_cli || bad "hook_no_cli: $rc $got"
+}
+test_hook_wraps_check_line() {
+  hook_tree 'echo "settings drift: 1 unreviewed (claude 1). Run: make settings-review"'
+  got=$("$T/home/.claude/hooks/settings-drift.sh" </dev/null); rc=$?
+  [ $rc -eq 0 ] && [ "$(jq -r .systemMessage <<<"$got")" = "settings drift: 1 unreviewed (claude 1). Run: make settings-review" ] && ok hook_wraps || bad "hook_wraps: $rc $got"
+}
+test_hook_silent_when_check_quiet() {
+  hook_tree 'exit 0'; got=$("$T/home/.claude/hooks/settings-drift.sh" </dev/null 2>&1); rc=$?
+  [ $rc -eq 0 ] && [ -z "$got" ] && ok hook_quiet || bad "hook_quiet: $rc $got"
+}
+test_hook_silent_when_check_fails() {
+  hook_tree 'echo boom; exit 3'; got=$("$T/home/.claude/hooks/settings-drift.sh" </dev/null 2>&1); rc=$?
+  [ $rc -eq 0 ] && [ -z "$got" ] && ok hook_fails || bad "hook_fails: $rc $got"
+}
+
 test_merge_rules
 test_search_path_order
 test_underscore_files_skipped
@@ -397,6 +421,10 @@ test_unknown_id_exit_1
 test_check_silent_within_7_days
 test_check_prints_after_7_days
 test_check_silent_no_drift
+test_hook_silent_without_cli
+test_hook_wraps_check_line
+test_hook_silent_when_check_quiet
+test_hook_silent_when_check_fails
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
