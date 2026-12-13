@@ -133,11 +133,22 @@ test:
 	./test/test_fish.sh
 	./test/test_macos_defaults.sh
 	./test/test_setup.sh
+	./test/test_agent_settings.sh
 	./test/test_exe_box.sh
 
 deploy:
 	./deploy.sh apply
 	@$(MAKE) skip-mutable-settings
+	./scripts/agent-settings reconcile
+
+# Reconcile compiled agent settings into the live files without a symlink deploy.
+reconcile-settings:
+	./scripts/agent-settings reconcile
+
+# List machine-side drift from the compiled settings, one item per line; then
+# resolve each with: scripts/agent-settings adopt|keep|drop <tool> <id>.
+settings-review:
+	./scripts/agent-settings review
 
 # Antigravity writes workspace trust state into its tracked settings.json
 # through the ~/.gemini symlink, so private repo paths accumulate in a file
@@ -194,9 +205,22 @@ check-copilot-instructions:
 		echo "copilot instructions mirror home/.agents/rules"; \
 	fi
 
+# Reads the index, not the worktree file: a settings.json edit staged without
+# its part (or the reverse) must fail before it is committed.
+check-settings-parts:
+	@unset AGENT_SETTINGS_PATH AGENT_SETTINGS_BASE; rc=0; \
+	for pair in claude:home/.claude/settings.json agy:home/.gemini/antigravity-cli/settings.json; do \
+		tool=$${pair%%:*}; path=$${pair#*:}; \
+		if ! diff <(./scripts/agent-settings compile --no-local $$tool | jq -S .) <(git show :$$path | jq -S .); then \
+			echo "check-settings-parts: $$path differs from settings.d/$$tool; edit the part, then for claude copy ./scripts/agent-settings compile --no-local claude into $$path; for agy use the make unskip-mutable-settings steps in CLAUDE.md (the live Antigravity file is untracked state until piece 2)" >&2; rc=1; \
+		fi; \
+	done; \
+	if [ $$rc -eq 0 ]; then echo "settings.json files match their settings.d parts"; fi; \
+	exit $$rc
+
 # The one definition of "safe to commit" -- CI runs this same target, so a
 # new check-* target is covered by both the moment it's added here.
-preflight: test check-symlinks check-skills check-skill-frontmatter check-editorconfig check-copilot-instructions check-macos-defaults check-site eval-validate eval-test
+preflight: test check-symlinks check-skills check-skill-frontmatter check-editorconfig check-copilot-instructions check-macos-defaults check-settings-parts check-site eval-validate eval-test
 
 # Skill eval suite (evals/). eval-validate and eval-test are offline and free,
 # and run in preflight. eval and eval-compare spend subscription usage: a

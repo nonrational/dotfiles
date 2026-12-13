@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/speak/speak-response.sh"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/speak/stop-speech.sh"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/speak/speak-context.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
